@@ -1,0 +1,10 @@
+target/
+.mvn/wrapper/maven-wrapper.jar
+.env
+.env.*
+.git/
+data/
+*.log
+.idea/
+*.iml
+tmdb_mock.py

@@ -1,0 +1,150 @@
+# Compose mo rong cho phan he Phim 18+ (PostgreSQL 16 + Redis 7 + VPS Worker FFmpeg).
+# Dung kem voi file chinh:
+#   docker compose -f docker-compose.yml -f docker-compose.adult.yml up -d
+# Khi KHONG chay file nay, site xem phim chinh van chay doc lap voi JSON + Caffeine.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rapphim-postgres
+    restart: unless-stopped
+    mem_limit: ${POSTGRES_MEM_LIMIT:-640m}
+    command:
+      [
+        "postgres",
+        "-c", "shared_buffers=160MB",
+        "-c", "work_mem=4MB",
+        "-c", "effective_cache_size=384MB",
+        "-c", "max_connections=60",
+      ]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    ports:
+      # Chi mo noi bo loopback de ket noi DBeaver qua SSH Tunnel, tuyet doi khong mo 0.0.0.0.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-vuaphim}
+      POSTGRES_USER: ${POSTGRES_USER:-rapphim}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}
+    volumes:
+      - rapphim-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rapphim} -d ${POSTGRES_DB:-vuaphim}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rapphim
+
+  redis:
+    image: redis:7-alpine
+    container_name: rapphim-redis
+    restart: unless-stopped
+    mem_limit: ${REDIS_MEM_LIMIT:-512m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD required}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD required}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-256mb}
+    # Dung volatile-lru thay vi allkeys-lru: chi xoa key cache co TTL khi day RAM,
+    # bao ve tuyet doi cac bo dem dirty (khong TTL) cho toi khi flush xuong PostgreSQL.
+    # Ghi requirepass vao tep tam (umask 077) de khong lo mat khau tren argv.
+    command:
+      [
+        "sh",
+        "-c",
+        "umask 077 && [ -n \"$$REDIS_PASSWORD\" ] || { echo 'REDIS_PASSWORD required' >&2; exit 1; }; escaped_pw=\"$$(printf '%s' \"$$REDIS_PASSWORD\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g')\" && printf 'requirepass \"%s\"\\n' \"$$escaped_pw\" > /tmp/redis-auth.conf && exec redis-server /tmp/redis-auth.conf --appendonly yes --maxmemory $${REDIS_MAXMEMORY:-256mb} --maxmemory-policy volatile-lru",
+      ]
+    volumes:
+      - rapphim-redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - rapphim
+
+  backend:
+    environment:
+      RAPPHIM_APP_DB_ENABLED: ${RAPPHIM_APP_DB_ENABLED:-true}
+      RAPPHIM_ADULT_INFRA_ENABLED: ${RAPPHIM_ADULT_INFRA_ENABLED:-true}
+      POSTGRES_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-vuaphim}
+      POSTGRES_DB: ${POSTGRES_DB:-vuaphim}
+      POSTGRES_USER: ${POSTGRES_USER:-rapphim}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}
+      POSTGRES_MAX_POOL_SIZE: ${POSTGRES_MAX_POOL_SIZE:-10}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD required}
+      ADULT_GATE_SECRET: ${ADULT_GATE_SECRET:-}
+      ADULT_KYC_ENCRYPTION_KEY: ${ADULT_KYC_ENCRYPTION_KEY:-}
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET:?WORKER_SHARED_SECRET required}
+      ADULT_ENABLED: ${ADULT_ENABLED:-true}
+      ADULT_NEUTRAL_EXIT_URL: ${ADULT_NEUTRAL_EXIT_URL:-/phimhay}
+      ADULT_R2_ENDPOINT: ${ADULT_R2_ENDPOINT:-}
+      ADULT_R2_BUCKET: ${ADULT_R2_BUCKET:-helloworld}
+      ADULT_R2_PUBLIC_DOMAIN: ${ADULT_R2_PUBLIC_DOMAIN:-}
+      RAPPHIM_CATALOG_API_URL: ${RAPPHIM_CATALOG_API_URL:-https://apivuaphim.phim-stream-b600.workers.dev}
+      ADULT_R2_ACCESS_KEY: ${ADULT_R2_ACCESS_KEY:-}
+      ADULT_R2_SECRET_KEY: ${ADULT_R2_SECRET_KEY:-}
+      ADULT_R2_PRIVATE_PREFIX: ${ADULT_R2_PRIVATE_PREFIX:-adult-private}
+      ADULT_R2_KYC_PREFIX: ${ADULT_R2_KYC_PREFIX:-adult-kyc}
+      ADULT_R2_PUBLIC_PREFIX: ${ADULT_R2_PUBLIC_PREFIX:-adult-public}
+      ADULT_HLS_SEGMENT_EXT: ${ADULT_HLS_SEGMENT_EXT:-jpg}
+      ADULT_HLS_SEGMENT_SECONDS: ${ADULT_HLS_SEGMENT_SECONDS:-3}
+      ADULT_HLS_TARGET_HEIGHT: ${ADULT_HLS_TARGET_HEIGHT:-1080}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  adult-worker:
+    build:
+      context: ./worker
+    image: ghcr.io/skywin88/10/rapphim-adult-worker:${TAG:-latest}
+    container_name: rapphim-adult-worker
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    mem_limit: ${WORKER_MEM_LIMIT:-1024m}
+    cpus: ${WORKER_CPUS:-1.5}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      BACKEND_INTERNAL_URL: ${WORKER_BACKEND_URL:-http://backend:8080}
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET:?WORKER_SHARED_SECRET required}
+      WORKER_FFMPEG_THREADS: ${WORKER_FFMPEG_THREADS:-2}
+      WORKER_FFMPEG_TIMEOUT_MS: ${WORKER_FFMPEG_TIMEOUT_MS:-1800000}
+      ADULT_R2_ENDPOINT: ${ADULT_R2_ENDPOINT:-}
+      ADULT_R2_BUCKET: ${ADULT_R2_BUCKET:-helloworld}
+      ADULT_R2_ACCESS_KEY: ${ADULT_R2_ACCESS_KEY:-}
+      ADULT_R2_SECRET_KEY: ${ADULT_R2_SECRET_KEY:-}
+      ADULT_R2_PRIVATE_PREFIX: ${ADULT_R2_PRIVATE_PREFIX:-adult-private/}
+      ADULT_HLS_SEGMENT_EXT: ${ADULT_HLS_SEGMENT_EXT:-jpg}
+      ADULT_HLS_SEGMENT_SECONDS: ${ADULT_HLS_SEGMENT_SECONDS:-3}
+      ADULT_HLS_TARGET_HEIGHT: ${ADULT_HLS_TARGET_HEIGHT:-1080}
+    dns:
+      - 172.29.0.53
+    depends_on:
+      backend:
+        condition: service_healthy
+      dns:
+        condition: service_started
+    networks:
+      - rapphim
+
+volumes:
+  rapphim-pgdata:
+  rapphim-redisdata:

@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+_media/
+.env
+.env.*
+.git/
+*.log
+.venv/
+ttsenv/
